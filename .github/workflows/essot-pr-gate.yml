@@ -1,0 +1,431 @@
+name: ESSOT Architecture Guard
+
+# ============================================================================
+# Real-Time GitHub PR & Push Architectural Governance (Fail-Closed)
+# ============================================================================
+# Once installed in a repository, ESSOT fails closed if credentials are missing
+# or analysis cannot complete. It inspects:
+#   - Pull Requests (main/master): blocks unauthorized drift from merging.
+#   - Direct Pushes (main/master): monitors solo commits post-push (works on
+#     private GitHub Free repos), marks the commit red/green, and opens/closes
+#     a single "ESSOT Drift Alert on <branch>" issue automatically.
+#
+# SETUP INSTRUCTIONS:
+# 1. In your ESSOT Web App:
+#    - Select an AI model in the top bar (automatically saved to your workspace).
+#    - Generate an ESSOT_API_KEY under Settings (⚙️).
+#    - Copy your ESSOT_PROJECT_ID from the Project card or top navigation bar.
+# 2. In your GitHub Repository: Go to Settings -> Secrets and variables -> Actions
+#    and add:
+#      - ESSOT_API_KEY     (Required: your personal or workspace API key)
+#      - ESSOT_PROJECT_ID  (Required: UUID of your project in ESSOT)
+#      - ESSOT_API_URL     (Optional: defaults to https://essot.space)
+#      - ESSOT_AI_MODEL    (Optional: variable or secret overriding workspace model,
+#                           e.g. openrouter:google/gemini-2.5-flash-lite)
+# 3. (Recommended for merge blocking) In GitHub Branch Protection:
+#    Go to Settings -> Branches -> Add rule for 'main' and check
+#    "Require status checks to pass before merging", selecting
+#    "ESSOT / Architecture Guard".
+#    (Solo developers: leave "Require approvals" unchecked / 0.)
+# ============================================================================
+
+on:
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+    branches:
+      - main
+      - master
+  push:
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+jobs:
+  architecture-governance:
+    name: ESSOT / Architecture Guard
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Extract Change Diff
+        id: pr_diff
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          ZERO_SHA="0000000000000000000000000000000000000000"
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            echo "Fetching target base branch comparison..."
+            git diff "origin/${BASE_REF}...HEAD" > pr_changes.diff
+          else
+            echo "Extracting push diff for ${AFTER_SHA}..."
+            if [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "$ZERO_SHA" ] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+              git diff "$BEFORE_SHA" "$AFTER_SHA" > pr_changes.diff
+            elif git rev-parse --verify "${AFTER_SHA}~1" >/dev/null 2>&1; then
+              git diff "${AFTER_SHA}~1" "$AFTER_SHA" > pr_changes.diff
+            else
+              git diff-tree --root -p --no-commit-id "$AFTER_SHA" > pr_changes.diff
+            fi
+          fi
+
+          DIFF_SIZE=$(wc -c < pr_changes.diff)
+          echo "Extracted diff ($DIFF_SIZE bytes)."
+          if [ "$DIFF_SIZE" -eq 0 ]; then
+            {
+              echo "### ⏭️ ESSOT Architecture Guard Skipped"
+              echo ""
+              echo "No code changes detected in this ${EVENT_NAME} diff."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "has_diff=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_diff=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Evaluate Architectural Drift with ESSOT
+        id: drift_check
+        if: steps.pr_diff.outputs.has_diff == 'true'
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          ESSOT_API_KEY: ${{ secrets.ESSOT_API_KEY }}
+          ESSOT_PROJECT_ID: ${{ secrets.ESSOT_PROJECT_ID }}
+          ESSOT_API_URL: ${{ secrets.ESSOT_API_URL }}
+          ESSOT_AI_MODEL: ${{ vars.ESSOT_AI_MODEL || secrets.ESSOT_AI_MODEL }}
+        run: |
+          set -euo pipefail
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            CONTEXT_LABEL="PR"
+          else
+            CONTEXT_LABEL="push"
+          fi
+
+          if [ -z "$ESSOT_API_KEY" ] || [ -z "$ESSOT_PROJECT_ID" ]; then
+            echo "❌ [ERROR]: ESSOT_API_KEY or ESSOT_PROJECT_ID secret is not set — failing closed instead of auto-passing ${CONTEXT_LABEL}."
+            echo "Add ESSOT_API_KEY and ESSOT_PROJECT_ID to GitHub Secrets (Settings -> Secrets -> Actions)."
+            {
+              echo "<!-- essot-pr-guard -->"
+              echo "### ⚠️ ESSOT / Architecture Guard — Missing Credentials"
+              echo ""
+              echo "\`ESSOT_API_KEY\` or \`ESSOT_PROJECT_ID\` is not configured in this repository (or this PR originates from a fork without access to repository secrets), so this check failed closed instead of passing without analysis."
+              echo ""
+              echo "**Resolution:** Configure \`ESSOT_API_KEY\` and \`ESSOT_PROJECT_ID\` in **Settings -> Secrets and variables -> Actions**. If this is an external fork PR, re-run the change from a branch inside the main repository."
+              echo ""
+              echo "*Evaluated via ESSOT Architecture Guard (GitHub Actions — no local editor required).*"
+            } > essot_report.md
+            cat essot_report.md >> "$GITHUB_STEP_SUMMARY"
+            echo "has_report=true" >> "$GITHUB_OUTPUT"
+            echo "drift_status=error" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+          TARGET_URL="${ESSOT_API_URL:-https://essot.space}"
+          TARGET_URL="${TARGET_URL%/}"
+          echo "Submitting ${CONTEXT_LABEL} diff to ESSOT Architectural Drift Engine at $TARGET_URL..."
+
+          # Write JSON payload to disk to avoid shell argument length limits on large diffs
+          jq -n --rawfile diff pr_changes.diff '{codebase_context: $diff}' > payload.json
+
+          CURL_ARGS=(
+            -sS
+            --max-time 120
+            -o response.json
+            -w "%{http_code}"
+            -X POST "${TARGET_URL}/api/v1/projects/${ESSOT_PROJECT_ID}/drift/report"
+            -H "Authorization: Bearer ${ESSOT_API_KEY}"
+            -H "Content-Type: application/json"
+          )
+          if [ -n "$ESSOT_AI_MODEL" ]; then
+            CURL_ARGS+=(-H "X-AI-Provider: ${ESSOT_AI_MODEL}")
+          fi
+          CURL_ARGS+=(--data-binary @payload.json)
+
+          set +e
+          HTTP_CODE=$(curl "${CURL_ARGS[@]}")
+          CURL_EXIT=$?
+          set -e
+
+          if [ "$CURL_EXIT" -ne 0 ]; then
+            echo "❌ [ERROR]: Failed to reach ESSOT API at ${TARGET_URL} (curl exit ${CURL_EXIT})."
+            {
+              echo "<!-- essot-pr-guard -->"
+              echo "### ⚠️ ESSOT / Architecture Guard — Connection Error"
+              echo ""
+              echo "Could not reach \`${TARGET_URL}\` (curl exit code \`${CURL_EXIT}\`). Check \`ESSOT_API_URL\` and ESSOT server availability."
+              echo ""
+              echo "*Evaluated via ESSOT Architecture Guard (GitHub Actions — no local editor required).*"
+            } > essot_report.md
+            cat essot_report.md >> "$GITHUB_STEP_SUMMARY"
+            echo "has_report=true" >> "$GITHUB_OUTPUT"
+            echo "drift_status=error" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+          if [ "$HTTP_CODE" -ne 200 ]; then
+            ERROR_BODY=$(head -c 1000 response.json 2>/dev/null || true)
+            echo "❌ [ERROR]: ESSOT API responded with HTTP ${HTTP_CODE}: ${ERROR_BODY}"
+            {
+              echo "<!-- essot-pr-guard -->"
+              echo "### ⚠️ ESSOT / Architecture Guard — API Error (HTTP ${HTTP_CODE})"
+              echo ""
+              echo "ESSOT returned HTTP \`${HTTP_CODE}\` while evaluating this ${CONTEXT_LABEL}:"
+              echo ""
+              echo '~~~text'
+              printf '%s\n' "$ERROR_BODY"
+              echo '~~~'
+              echo ""
+              echo "**Checks:** Verify \`ESSOT_API_KEY\`, \`ESSOT_PROJECT_ID\`, linked OpenRouter key, and that an AI model is selected in ESSOT (or set \`ESSOT_AI_MODEL\`)."
+              echo ""
+              echo "*Evaluated via ESSOT Architecture Guard (GitHub Actions — no local editor required).*"
+            } > essot_report.md
+            cat essot_report.md >> "$GITHUB_STEP_SUMMARY"
+            echo "has_report=true" >> "$GITHUB_OUTPUT"
+            echo "drift_status=error" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+          if ! jq -e . response.json >/dev/null 2>&1; then
+            RAW_BODY=$(head -c 1000 response.json 2>/dev/null || true)
+            echo "❌ [ERROR]: ESSOT API returned invalid JSON: ${RAW_BODY}"
+            {
+              echo "<!-- essot-pr-guard -->"
+              echo "### ⚠️ ESSOT / Architecture Guard — Invalid Response"
+              echo ""
+              echo "ESSOT returned non-JSON output while evaluating this ${CONTEXT_LABEL}:"
+              echo ""
+              echo '~~~text'
+              printf '%s\n' "$RAW_BODY"
+              echo '~~~'
+              echo ""
+              echo "*Evaluated via ESSOT Architecture Guard (GitHub Actions — no local editor required).*"
+            } > essot_report.md
+            cat essot_report.md >> "$GITHUB_STEP_SUMMARY"
+            echo "has_report=true" >> "$GITHUB_OUTPUT"
+            echo "drift_status=error" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+          HAS_AI_FAILURE=$(jq -r 'if (type == "object") and (.drift_items | type == "array") then [.drift_items[] | select((type == "object") and .rule == "AI_ANALYSIS_FAILED")] | length else 0 end' response.json)
+
+          write_findings() {
+            if [ "${ITEM_COUNT:-0}" -gt 0 ]; then
+              echo ""
+              echo "#### Detected Findings"
+              echo ""
+              jq -r '.drift_items[]? | objects | "- **[\(.severity // "UNKNOWN")]** `\((.rule // "DRIFT-VIOLATION") | tostring | gsub("[\\r\\n]+"; " "))` in `\((.component // "Codebase") | tostring | gsub("[\\r\\n]+"; " "))`: \((.message // "") | tostring | gsub("[\\r\\n]+"; " "))"' response.json
+            fi
+          }
+
+          if [ "$HAS_AI_FAILURE" -gt 0 ]; then
+            ITEM_COUNT=$(jq -r '.drift_items | length' response.json)
+            echo "❌ [ERROR]: ESSOT AI drift analysis failed — refusing to auto-pass ${CONTEXT_LABEL}."
+            jq -r '.drift_items[]? | objects | "  • [\(.severity // "UNKNOWN")] \(.rule // "DRIFT-VIOLATION") in \(.component // "Codebase"): \(.message // "")"' response.json
+            {
+              echo "<!-- essot-pr-guard -->"
+              echo "### ⚠️ ESSOT / Architecture Guard — Analysis Error"
+              echo ""
+              echo "The ESSOT Drift Engine could not complete AI analysis for this ${CONTEXT_LABEL}, so this check failed closed instead of auto-passing."
+              write_findings
+              echo ""
+              echo "**Resolution:** Verify your OpenRouter key, quota, and selected model in ESSOT (or \`ESSOT_AI_MODEL\`), then re-run this check."
+              echo ""
+              echo "*Evaluated via ESSOT Architecture Guard (GitHub Actions — no local editor required).*"
+            } > essot_report.md
+            cat essot_report.md >> "$GITHUB_STEP_SUMMARY"
+            echo "has_report=true" >> "$GITHUB_OUTPUT"
+            echo "drift_status=error" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+          VALID_RESPONSE=$(jq -r 'if (type == "object") and (.drift_score | (type == "number" and isfinite)) and (.drift_items | type == "array") then "true" else "false" end' response.json)
+          if [ "$VALID_RESPONSE" != "true" ]; then
+            RAW_BODY=$(head -c 1000 response.json 2>/dev/null || true)
+            echo "❌ [ERROR]: ESSOT API response is missing a valid numeric drift_score or drift_items array — refusing to auto-pass ${CONTEXT_LABEL}."
+            {
+              echo "<!-- essot-pr-guard -->"
+              echo "### ⚠️ ESSOT / Architecture Guard — Incomplete Response"
+              echo ""
+              echo "ESSOT returned HTTP \`200\`, but the response did not include a valid finite numeric \`drift_score\` and \`drift_items\` array, so this check failed closed instead of auto-passing:"
+              echo ""
+              echo '~~~text'
+              printf '%s\n' "$RAW_BODY"
+              echo '~~~'
+              echo ""
+              echo "**Checks:** Verify \`ESSOT_API_URL\` points to the ESSOT backend and that the server version matches this workflow."
+              echo ""
+              echo "*Evaluated via ESSOT Architecture Guard (GitHub Actions — no local editor required).*"
+            } > essot_report.md
+            cat essot_report.md >> "$GITHUB_STEP_SUMMARY"
+            echo "has_report=true" >> "$GITHUB_OUTPUT"
+            echo "drift_status=error" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+          SCORE=$(jq -r '.drift_score' response.json)
+          ITEM_COUNT=$(jq -r '.drift_items | length' response.json)
+          COUNT=$(jq -r 'if (.drift_count | type == "number") then .drift_count else (.drift_items | length) end' response.json)
+          HAS_CRITICAL=$(jq -r '[.drift_items[] | select((type == "object") and .severity == "HIGH")] | length' response.json)
+          IS_BELOW_THRESHOLD=$(jq -r 'if .drift_score < 80 then 1 else 0 end' response.json)
+
+          echo "=========================================================="
+          echo "ESSOT Architecture Alignment Score: $SCORE / 100"
+          echo "Detected Drift Items: $COUNT"
+          echo "=========================================================="
+
+          if [ "$IS_BELOW_THRESHOLD" -eq 1 ] || [ "$HAS_CRITICAL" -gt 0 ]; then
+            echo "❌ [BLOCKED]: This ${CONTEXT_LABEL} introduces unauthorized architectural drift!"
+            echo ""
+            echo "Violations Detected:"
+            jq -r '.drift_items[]? | "  • [\(.severity)] \(.rule) in \(.component): \(.message)"' response.json
+            echo ""
+            echo "Resolution Steps:"
+            echo "1. Align implementation code with active SSOT specifications (ADRs, schemas)."
+            echo "2. Or update your SSOT in Softfact Studio / via essot-mcp-server before merging."
+            {
+              echo "<!-- essot-pr-guard -->"
+              echo "### ❌ ESSOT / Architecture Guard — BLOCKED"
+              echo ""
+              echo "| Metric | Value |"
+              echo "| :--- | :--- |"
+              echo "| **Alignment Score** | \`${SCORE} / 100\` *(threshold: >= 80)* |"
+              echo "| **Drift Items** | \`${COUNT}\` *(HIGH severity: ${HAS_CRITICAL})* |"
+              write_findings
+              echo ""
+              echo "#### Resolution Steps"
+              echo "1. Align implementation code with active SSOT specifications (ADRs, schemas)."
+              echo "2. Or update your SSOT in Softfact Studio / via \`essot-mcp-server\` before merging."
+              echo ""
+              echo "*Evaluated via ESSOT Architecture Guard (GitHub Actions — no local editor required).*"
+            } > essot_report.md
+            cat essot_report.md >> "$GITHUB_STEP_SUMMARY"
+            echo "has_report=true" >> "$GITHUB_OUTPUT"
+            echo "drift_status=blocked" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+          echo "✅ [PASSED]: This ${CONTEXT_LABEL} complies with approved SSOT architecture specifications."
+          {
+            echo "<!-- essot-pr-guard -->"
+            echo "### ✅ ESSOT / Architecture Guard — PASSED"
+            echo ""
+            echo "| Metric | Value |"
+            echo "| :--- | :--- |"
+            echo "| **Alignment Score** | \`${SCORE} / 100\` *(threshold: >= 80)* |"
+            echo "| **Drift Items** | \`${COUNT}\` *(HIGH severity: ${HAS_CRITICAL})* |"
+            write_findings
+            echo ""
+            echo "*Evaluated via ESSOT Architecture Guard (GitHub Actions — no local editor required).*"
+          } > essot_report.md
+          cat essot_report.md >> "$GITHUB_STEP_SUMMARY"
+          echo "has_report=true" >> "$GITHUB_OUTPUT"
+          echo "drift_status=passed" >> "$GITHUB_OUTPUT"
+
+      - name: Post PR Governance Summary Comment
+        if: always() && github.event_name == 'pull_request' && steps.drift_check.outputs.has_report == 'true' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require("fs");
+            const marker = "<!-- essot-pr-guard -->";
+            const body = fs.readFileSync("essot_report.md", "utf8");
+            try {
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                per_page: 100,
+              });
+              const existing = comments.find((c) => c.body && c.body.includes(marker));
+              if (existing) {
+                await github.rest.issues.updateComment({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  comment_id: existing.id,
+                  body,
+                });
+              } else {
+                await github.rest.issues.createComment({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: context.issue.number,
+                  body,
+                });
+              }
+            } catch (err) {
+              core.warning(`Could not post PR summary comment (check repository workflow permissions): ${err.message}`);
+            }
+
+      - name: Update Push Drift Alert Issue
+        if: always() && github.event_name == 'push' && steps.drift_check.outputs.has_report == 'true'
+        env:
+          DRIFT_STATUS: ${{ steps.drift_check.outputs.drift_status }}
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require("fs");
+            const branch = context.ref.replace(/^refs\/heads\//, "");
+            const marker = `<!-- essot-push-drift-alert:${branch} -->`;
+            const status = process.env.DRIFT_STATUS || "";
+            const commitUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/commit/${context.sha}`;
+            const report = fs.readFileSync("essot_report.md", "utf8");
+            const body = `${marker}\n**Commit:** \`${context.sha.slice(0, 7)}\` (${commitUrl})\n\n${report}`;
+
+            try {
+              const issues = await github.paginate(github.rest.issues.listForRepo, {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                state: "open",
+                per_page: 100,
+              });
+              const existing = issues.find(
+                (i) => !i.pull_request && i.user?.login === "github-actions[bot]" && i.body?.includes(marker)
+              );
+
+              if (status === "blocked") {
+                if (existing) {
+                  await github.rest.issues.update({
+                    owner: context.repo.owner,
+                    repo: context.repo.repo,
+                    issue_number: existing.number,
+                    body,
+                  });
+                } else {
+                  await github.rest.issues.create({
+                    owner: context.repo.owner,
+                    repo: context.repo.repo,
+                    title: `ESSOT Drift Alert on ${branch}`,
+                    body,
+                  });
+                }
+              } else if (status === "passed" && existing) {
+                await github.rest.issues.createComment({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: existing.number,
+                  body: `Resolved by \`${context.sha.slice(0, 7)}\` (${commitUrl}).\n\n${report}`,
+                });
+                await github.rest.issues.update({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: existing.number,
+                  state: "closed",
+                });
+              }
+            } catch (err) {
+              core.warning(`Could not update push drift alert issue (check repository Issues settings and workflow permissions): ${err.message}`);
+            }
