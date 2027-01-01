@@ -252,15 +252,29 @@ jobs:
             exit 1
           fi
 
-          VALID_RESPONSE=$(jq -r 'if (type == "object") and (.drift_score | (type == "number" and isfinite)) and (.drift_items | type == "array") then "true" else "false" end' response.json)
+          VALID_RESPONSE=$(jq -r '
+            def non_empty_string: (type == "string") and test("\\S");
+            def valid_drift_item:
+              (type == "object")
+              and (.rule | non_empty_string)
+              and (.severity | (type == "string") and (. == "HIGH" or . == "MEDIUM" or . == "LOW"))
+              and (.component | non_empty_string)
+              and (.message | non_empty_string);
+            if (type == "object")
+              and (.drift_score | (type == "number" and isfinite))
+              and (.drift_items | type == "array")
+              and (.drift_items | all(valid_drift_item))
+              and ((has("drift_count") | not) or ((.drift_count | (type == "number" and isfinite)) and .drift_count == (.drift_items | length)))
+            then "true" else "false" end
+          ' response.json)
           if [ "$VALID_RESPONSE" != "true" ]; then
             RAW_BODY=$(head -c 1000 response.json 2>/dev/null || true)
-            echo "❌ [ERROR]: ESSOT API response is missing a valid numeric drift_score or drift_items array — refusing to auto-pass ${CONTEXT_LABEL}."
+            echo "❌ [ERROR]: ESSOT API response failed schema validation (invalid drift_score, drift_items item, or drift_count) — refusing to auto-pass ${CONTEXT_LABEL}."
             {
               echo "<!-- essot-pr-guard -->"
               echo "### ⚠️ ESSOT / Architecture Guard — Incomplete Response"
               echo ""
-              echo "ESSOT returned HTTP \`200\`, but the response did not include a valid finite numeric \`drift_score\` and \`drift_items\` array, so this check failed closed instead of auto-passing:"
+              echo "ESSOT returned HTTP \`200\`, but the response did not include a valid finite numeric \`drift_score\`, a valid \`drift_items\` array (every item must be an object with non-empty \`rule\`, \`component\`, and \`message\` strings and \`severity\` set to \`HIGH\`, \`MEDIUM\`, or \`LOW\`), and a matching \`drift_count\` (when present), so this check failed closed instead of auto-passing:"
               echo ""
               echo '~~~text'
               printf '%s\n' "$RAW_BODY"
